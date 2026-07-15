@@ -1,6 +1,8 @@
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui};
 
+use crate::rendering::grid::ShowGrid;
+use crate::scene::ShowSunLine;
 use crate::simulation::SimulationSettings;
 
 #[derive(Resource, Default)]
@@ -76,6 +78,8 @@ fn scale_ui(
     mut contexts: EguiContexts,
     mut sim: ResMut<SimulationSettings>,
     mut ui: ResMut<UiState>,
+    mut show_sun_line: ResMut<ShowSunLine>,
+    mut show_grid: ResMut<ShowGrid>,
 ) -> Result {
     if !ui.scale_window_open {
         return Ok(());
@@ -95,6 +99,9 @@ fn scale_ui(
                 sim.scale = 1.0 / divisor;
             }
             ui.label(format!("scale = {:.3e}", sim.scale));
+            ui.separator();
+            ui.checkbox(&mut show_sun_line.0, "Sun direction");
+            ui.checkbox(&mut show_grid.0, "Grid");
         });
     Ok(())
 }

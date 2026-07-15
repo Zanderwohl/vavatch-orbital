@@ -1,4 +1,6 @@
+use bevy::camera::Hdr;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
+use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
 
@@ -12,9 +14,9 @@ pub struct CameraLook {
 impl Default for CameraLook {
     fn default() -> Self {
         Self {
-            yaw: 0.0,
-            pitch: std::f32::consts::FRAC_PI_6,
-            distance: 15.0,
+            yaw: std::f32::consts::FRAC_PI_6,
+            pitch: -std::f32::consts::FRAC_PI_6,
+            distance: 0.5,
         }
     }
 }
@@ -30,8 +32,8 @@ pub struct CameraControlSettings {
 impl Default for CameraControlSettings {
     fn default() -> Self {
         Self {
-            mouse_move_speed_factor: 0.005,
-            scroll_speed: 0.1,
+            mouse_move_speed_factor: 0.003,
+            scroll_speed: 0.01,
             distance_min: 0.1,
             distance_max: 100.0,
         }
@@ -49,16 +51,32 @@ impl Plugin for CameraPlugin {
 }
 
 fn spawn_camera(mut commands: Commands) {
+    let look = CameraLook::default();
+    let transform = transform_from_look(&look);
     commands.spawn((
         Camera3d::default(),
-        Transform::from_xyz(0.0, 8.0, 15.0).looking_at(Vec3::ZERO, Vec3::Y),
-        CameraLook::default(),
+        Projection::Perspective(PerspectiveProjection {
+            near: 0.001,
+            far: 1000.0,
+            ..default()
+        }),
+        Bloom::NATURAL,
+        Hdr,
+        transform,
+        look,
         AmbientLight {
             color: Color::srgb(0.7, 0.8, 1.0),
-            brightness: 150.0,
+            brightness: 50.0,
             ..default()
         },
     ));
+}
+
+fn transform_from_look(look: &CameraLook) -> Transform {
+    let dir = Quat::from_axis_angle(Vec3::Y, look.yaw)
+        * Quat::from_axis_angle(Vec3::X, look.pitch)
+        * Vec3::Z;
+    Transform::from_translation(dir * look.distance).looking_at(Vec3::ZERO, Vec3::Y)
 }
 
 fn toggle_cursor_grab(
@@ -97,14 +115,13 @@ fn camera_orbit(
     }
 
     if scroll.delta.y != 0.0 {
-        let factor = 1.0 - scroll.delta.y * settings.scroll_speed;
+        // Continuous exponential zoom: d(distance)/d(scroll) = -scroll_speed * distance,
+        // integrated over the scroll delta. Symmetric and chunking-independent — scrolling
+        // in Δ then out Δ returns exactly to the starting distance regardless of Δ.
+        let factor = (-scroll.delta.y * settings.scroll_speed).exp();
         look.distance =
             (look.distance * factor).clamp(settings.distance_min, settings.distance_max);
     }
 
-    let dir = Quat::from_axis_angle(Vec3::Y, look.yaw)
-        * Quat::from_axis_angle(Vec3::X, look.pitch)
-        * Vec3::Z;
-    let pos = dir * look.distance;
-    **transform = Transform::from_translation(pos).looking_at(Vec3::ZERO, Vec3::Y);
+    **transform = transform_from_look(look);
 }

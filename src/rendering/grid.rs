@@ -8,15 +8,22 @@ pub struct Grid {
     pub length: u32,
 }
 
+#[derive(Resource, Default)]
+pub struct ShowGrid(pub bool);
+
 pub struct GridPlugin;
 
 impl Plugin for GridPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, draw_grids);
+        app.init_resource::<ShowGrid>()
+            .add_systems(Update, draw_grids);
     }
 }
 
-fn draw_grids(mut gizmos: Gizmos, grids: Query<(&Grid, &Transform)>) {
+fn draw_grids(mut gizmos: Gizmos, grids: Query<(&Grid, &Transform)>, show: Res<ShowGrid>) {
+    if !show.0 {
+        return;
+    }
     for (grid, transform) in &grids {
         let w = grid.width as f32 * grid.cell_size;
         let l = grid.length as f32 * grid.cell_size;
