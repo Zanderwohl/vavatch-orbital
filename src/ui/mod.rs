@@ -2,6 +2,7 @@ use bevy::prelude::*;
 use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui};
 
 use crate::rendering::grid::ShowGrid;
+use crate::rendering::starfield::StarfieldSettings;
 use crate::scene::ShowSunLine;
 use crate::simulation::SimulationSettings;
 
@@ -80,6 +81,7 @@ fn scale_ui(
     mut ui: ResMut<UiState>,
     mut show_sun_line: ResMut<ShowSunLine>,
     mut show_grid: ResMut<ShowGrid>,
+    mut starfield: ResMut<StarfieldSettings>,
 ) -> Result {
     if !ui.scale_window_open {
         return Ok(());
@@ -102,6 +104,12 @@ fn scale_ui(
             ui.separator();
             ui.checkbox(&mut show_sun_line.0, "Sun direction");
             ui.checkbox(&mut show_grid.0, "Grid");
+            ui.separator();
+            ui.add(
+                egui::Slider::new(&mut starfield.brightness, 0.0..=1000.0)
+                    .logarithmic(true)
+                    .text("star brightness"),
+            );
         });
     Ok(())
 }

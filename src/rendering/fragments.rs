@@ -56,6 +56,7 @@ fn spawn_fragments(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     stored: Option<Res<FragmentMaterials>>,
+    sim: Res<SimulationSettings>,
     orbitals: Query<(&Orbital, &Destruction), Added<Destruction>>,
 ) {
     // Prepare (or reuse) the three material handles the first time an orbital shows up.
@@ -149,6 +150,7 @@ fn spawn_fragments(
                     floor_corners,
                     floor_uvs,
                     floor_front_hint,
+                    sim.scale,
                 );
                 spawn_face(
                     &mut commands,
@@ -160,6 +162,7 @@ fn spawn_fragments(
                     wall_corners,
                     wall_uvs,
                     wall_front_hint,
+                    sim.scale,
                 );
             }
         }
@@ -176,6 +179,7 @@ fn spawn_face(
     corners: [Vec3; 4],
     uvs: [Vec2; 4],
     front_hint: Vec3,
+    world_scale: f32,
 ) {
     let centroid = (corners[0] + corners[1] + corners[2] + corners[3]) * 0.25;
     let local: [Vec3; 4] = std::array::from_fn(|i| corners[i] - centroid);
@@ -189,6 +193,15 @@ fn spawn_face(
         FragmentFace::Wall => (mats.wall.clone(), mats.outer_shell.clone()),
     };
 
+    // Attached-state transform at t=0. Default Destruction.start_time is > 0, so
+    // every fragment is attached at scene start; this places them correctly on
+    // frame 1 without depending on update_fragment_transforms racing spawn_fragments.
+    let initial_transform = Transform {
+        translation: centroid * world_scale,
+        rotation: Quat::IDENTITY,
+        scale: Vec3::splat(world_scale),
+    };
+
     commands.spawn((
         Fragment {
             col,
@@ -198,7 +211,7 @@ fn spawn_face(
         },
         Mesh3d(front_handle),
         MeshMaterial3d(front_mat),
-        Transform::IDENTITY,
+        initial_transform,
     ));
     commands.spawn((
         Fragment {
@@ -209,7 +222,7 @@ fn spawn_face(
         },
         Mesh3d(back_handle),
         MeshMaterial3d(back_mat),
-        Transform::IDENTITY,
+        initial_transform,
     ));
 }
 
@@ -263,6 +276,15 @@ fn update_fragment_transforms(
     sim: Res<SimulationSettings>,
     mut fragments: Query<(&Fragment, &mut Transform)>,
 ) {
+    // Fragment transforms are a pure function of sim.seconds and sim.scale — nothing
+    // else feeds in. If neither has changed since we last ran (paused, no UI drag,
+    // no fixed-timestep tick), we can skip the whole 8192-entity write pass. Each
+    // write on Transform marks Changed<Transform>, which cascades into propagation
+    // + render-instance re-upload every frame otherwise.
+    if !sim.is_changed() {
+        return;
+    }
+
     let Some(orbital) = orbital else { return };
     let (orb, dest) = *orbital;
 

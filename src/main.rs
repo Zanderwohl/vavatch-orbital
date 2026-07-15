@@ -15,6 +15,7 @@ fn main() {
             }),
             ..default()
         }))
+        .insert_resource(ClearColor(Color::BLACK))
         .add_plugins((
             simulation::SimulationPlugin,
             rendering::RenderingPlugin,

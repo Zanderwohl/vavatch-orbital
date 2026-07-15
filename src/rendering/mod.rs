@@ -3,6 +3,7 @@ pub mod destroyed_orbital;
 pub mod fragments;
 pub mod grid;
 pub mod orbital;
+pub mod starfield;
 
 use bevy::prelude::*;
 
@@ -15,6 +16,7 @@ impl Plugin for RenderingPlugin {
             grid::GridPlugin,
             destroyed_orbital::DestroyedOrbitalRenderPlugin,
             fragments::FragmentsPlugin,
+            starfield::StarfieldPlugin,
         ));
     }
 }
