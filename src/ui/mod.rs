@@ -1,6 +1,8 @@
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui};
 
+use crate::rendering::destroyed_orbital::LaserSourceSettings;
+use crate::rendering::fragments::FragmentHeatSettings;
 use crate::rendering::grid::ShowGrid;
 use crate::rendering::starfield::StarfieldSettings;
 use crate::scene::ShowSunLine;
@@ -82,6 +84,8 @@ fn scale_ui(
     mut show_sun_line: ResMut<ShowSunLine>,
     mut show_grid: ResMut<ShowGrid>,
     mut starfield: ResMut<StarfieldSettings>,
+    mut laser_source: ResMut<LaserSourceSettings>,
+    mut fragment_heat: ResMut<FragmentHeatSettings>,
 ) -> Result {
     if !ui.scale_window_open {
         return Ok(());
@@ -110,6 +114,40 @@ fn scale_ui(
                     .logarithmic(true)
                     .text("star brightness"),
             );
+            ui.separator();
+            let mut intensity = laser_source.intensity;
+            if ui
+                .add(
+                    egui::Slider::new(&mut intensity, 0.0..=1000.0)
+                        .logarithmic(true)
+                        .text("laser source intensity"),
+                )
+                .changed()
+            {
+                laser_source.intensity = intensity;
+            }
+            let mut pulse = laser_source.pulse_freq;
+            if ui
+                .add(
+                    egui::Slider::new(&mut pulse, 0.0..=20.0)
+                        .text("laser pulse (Hz sim)"),
+                )
+                .changed()
+            {
+                laser_source.pulse_freq = pulse;
+            }
+            ui.separator();
+            let mut glow = fragment_heat.glow_multiplier;
+            if ui
+                .add(
+                    egui::Slider::new(&mut glow, 0.0..=100.0)
+                        .logarithmic(true)
+                        .text("fragment heat glow"),
+                )
+                .changed()
+            {
+                fragment_heat.glow_multiplier = glow;
+            }
         });
     Ok(())
 }

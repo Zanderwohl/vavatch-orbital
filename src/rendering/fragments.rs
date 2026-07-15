@@ -1,6 +1,9 @@
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::pbr::{ExtendedMaterial, MaterialExtension};
 use bevy::prelude::*;
+use bevy::render::render_resource::AsBindGroup;
+use bevy::shader::ShaderRef;
 use std::f32::consts::TAU;
 
 use crate::simulation::SimulationSettings;
@@ -10,11 +13,41 @@ use crate::simulation::orbital::Orbital;
 const MAX_SPIN_RATE: f32 = 0.0002;
 const MAX_JITTER_FRACTION: f32 = 0.05;
 
+const SHADER_PATH: &str = "shaders/fragments_hot.wgsl";
+
+// Contact-pulse defaults. See fragments_hot.wgsl for the piecewise.
+const DEFAULT_HEATING_DURATION: f32 = 10.0;
+// 100× brighter than the previous 4.0 baseline so the pulse comfortably
+// clears the HDR bloom threshold from any zoom level.
+const DEFAULT_HEATING_INTENSITY: f32 = 4000.0;
+const DEFAULT_GLOW_MULTIPLIER: f32 = 5.0;
+
+#[derive(Resource)]
+pub struct FragmentHeatSettings {
+    /// Runtime scale on the fragment emissive output. Multiplies both the
+    /// heating-window pulse and the cooling blackbody. Tune upward to boost
+    /// bloom visibility.
+    pub glow_multiplier: f32,
+}
+
+impl Default for FragmentHeatSettings {
+    fn default() -> Self {
+        Self {
+            glow_multiplier: DEFAULT_GLOW_MULTIPLIER,
+        }
+    }
+}
+
 pub struct FragmentsPlugin;
 
 impl Plugin for FragmentsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, (spawn_fragments, update_fragment_transforms));
+        app.add_plugins(MaterialPlugin::<HotFragmentMaterial>::default())
+            .init_resource::<FragmentHeatSettings>()
+            .add_systems(
+                Update,
+                (spawn_fragments, update_fragment_transforms, sync_fragment_heat),
+            );
     }
 }
 
@@ -34,27 +67,77 @@ struct Fragment {
     centroid_local: Vec3,
 }
 
-#[derive(Resource)]
-struct FragmentMaterials {
-    floor: Handle<StandardMaterial>,
-    wall: Handle<StandardMaterial>,
-    outer_shell: Handle<StandardMaterial>,
+// ---- Extended material ---------------------------------------------------
+//
+// Fields must appear in the same order (and with the same alignment) as the
+// corresponding `FragmentHeat` struct in `assets/shaders/fragments_hot.wgsl`.
+// Bindings 100+ are reserved for extensions (0-99 = StandardMaterial).
+
+#[derive(Asset, AsBindGroup, TypePath, Debug, Clone)]
+pub struct FragmentHeat {
+    // Packed vec4 so the extension binding is a single WGSL-aligned uniform.
+    // Field order matches the `FragmentHeat` struct in the WGSL:
+    //   heat = (sim_seconds, heating_duration, heating_intensity, glow_multiplier)
+    #[uniform(100)]
+    pub heat: Vec4,
 }
 
-fn steel_material() -> StandardMaterial {
-    // Rough steel PBR params. base_color drives reflection tint for full-metallic.
-    StandardMaterial {
-        base_color: Color::srgb(0.55, 0.57, 0.60),
-        metallic: 1.0,
-        perceptual_roughness: 0.55,
-        ..default()
+impl Default for FragmentHeat {
+    fn default() -> Self {
+        Self {
+            heat: Vec4::new(
+                0.0,
+                DEFAULT_HEATING_DURATION,
+                DEFAULT_HEATING_INTENSITY,
+                DEFAULT_GLOW_MULTIPLIER,
+            ),
+        }
     }
+}
+
+impl MaterialExtension for FragmentHeat {
+    fn fragment_shader() -> ShaderRef {
+        SHADER_PATH.into()
+    }
+    fn deferred_fragment_shader() -> ShaderRef {
+        SHADER_PATH.into()
+    }
+}
+
+pub type HotFragmentMaterial = ExtendedMaterial<StandardMaterial, FragmentHeat>;
+
+#[derive(Resource)]
+struct FragmentMaterials {
+    floor: Handle<HotFragmentMaterial>,
+    wall: Handle<HotFragmentMaterial>,
+    outer_shell: Handle<HotFragmentMaterial>,
+}
+
+fn steel_material() -> HotFragmentMaterial {
+    // Rough steel PBR params. base_color drives reflection tint for full-metallic.
+    ExtendedMaterial {
+        base: StandardMaterial {
+            base_color: Color::srgb(0.55, 0.57, 0.60),
+            metallic: 1.0,
+            perceptual_roughness: 0.55,
+            ..default()
+        },
+        extension: FragmentHeat::default(),
+    }
+}
+
+// ---- Spawning ------------------------------------------------------------
+
+fn release_time_for(col: u32, dest: &Destruction) -> f32 {
+    dest.start_time
+        + ((col as f32 + 0.5) / dest.columns as f32)
+            * (dest.end_time - dest.start_time)
 }
 
 fn spawn_fragments(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut materials: ResMut<Assets<HotFragmentMaterial>>,
     stored: Option<Res<FragmentMaterials>>,
     sim: Res<SimulationSettings>,
     orbitals: Query<(&Orbital, &Destruction), Added<Destruction>>,
@@ -100,6 +183,8 @@ fn spawn_fragments(
             // U spans this fragment's slice of the full ring.
             let u_a = col as f32 / dest.columns as f32;
             let u_b = (col + 1) as f32 / dest.columns as f32;
+
+            let release_time = release_time_for(col, dest);
 
             for side_i in 0..2u32 {
                 let s: f32 = if side_i == 0 { -1.0 } else { 1.0 };
@@ -150,6 +235,7 @@ fn spawn_fragments(
                     floor_corners,
                     floor_uvs,
                     floor_front_hint,
+                    release_time,
                     sim.scale,
                 );
                 spawn_face(
@@ -162,6 +248,7 @@ fn spawn_fragments(
                     wall_corners,
                     wall_uvs,
                     wall_front_hint,
+                    release_time,
                     sim.scale,
                 );
             }
@@ -179,12 +266,13 @@ fn spawn_face(
     corners: [Vec3; 4],
     uvs: [Vec2; 4],
     front_hint: Vec3,
+    release_time: f32,
     world_scale: f32,
 ) {
     let centroid = (corners[0] + corners[1] + corners[2] + corners[3]) * 0.25;
     let local: [Vec3; 4] = std::array::from_fn(|i| corners[i] - centroid);
 
-    let (front_mesh, back_mesh) = build_face_meshes(local, uvs, front_hint);
+    let (front_mesh, back_mesh) = build_face_meshes(local, uvs, front_hint, release_time);
     let front_handle = meshes.add(front_mesh);
     let back_handle = meshes.add(back_mesh);
 
@@ -226,7 +314,12 @@ fn spawn_face(
     ));
 }
 
-fn build_face_meshes(local: [Vec3; 4], uvs: [Vec2; 4], front_hint: Vec3) -> (Mesh, Mesh) {
+fn build_face_meshes(
+    local: [Vec3; 4],
+    uvs: [Vec2; 4],
+    front_hint: Vec3,
+    release_time: f32,
+) -> (Mesh, Mesh) {
     // Natural CCW normal from vertex order 0→1→2.
     let ccw_normal = (local[1] - local[0])
         .cross(local[2] - local[0])
@@ -246,8 +339,8 @@ fn build_face_meshes(local: [Vec3; 4], uvs: [Vec2; 4], front_hint: Vec3) -> (Mes
     let positions: Vec<[f32; 3]> = local.iter().map(|v| [v.x, v.y, v.z]).collect();
     let uv_attr: Vec<[f32; 2]> = uvs.iter().map(|v| [v.x, v.y]).collect();
 
-    let front = new_quad_mesh(&positions, &uv_attr, front_normal, &front_indices);
-    let back = new_quad_mesh(&positions, &uv_attr, back_normal, &back_indices);
+    let front = new_quad_mesh(&positions, &uv_attr, front_normal, &front_indices, release_time);
+    let back = new_quad_mesh(&positions, &uv_attr, back_normal, &back_indices, release_time);
     (front, back)
 }
 
@@ -256,6 +349,7 @@ fn new_quad_mesh(
     uvs: &[[f32; 2]],
     normal: Vec3,
     indices: &[u32; 6],
+    release_time: f32,
 ) -> Mesh {
     let mut mesh = Mesh::new(
         PrimitiveTopology::TriangleList,
@@ -267,9 +361,14 @@ fn new_quad_mesh(
         vec![[normal.x, normal.y, normal.z]; 4],
     );
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs.to_vec());
+    // UV_1 hijacked to carry per-fragment release_time. The heat shader
+    // reads in.uv_b.x; nothing samples UV_B for real textures on these meshes.
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, vec![[release_time, 0.0]; 4]);
     mesh.insert_indices(Indices::U32(indices.to_vec()));
     mesh
 }
+
+// ---- Per-frame systems --------------------------------------------------
 
 fn update_fragment_transforms(
     orbital: Option<Single<(&Orbital, &Destruction)>>,
@@ -294,9 +393,7 @@ fn update_fragment_transforms(
 
     for (frag, mut transform) in &mut fragments {
         let home_angle = frag.col as f32 / dest.columns as f32 * TAU;
-        let release_time = dest.start_time
-            + ((frag.col as f32 + 0.5) / dest.columns as f32)
-                * (dest.end_time - dest.start_time);
+        let release_time = release_time_for(frag.col, dest);
 
         if t < release_time {
             // Attached: centroid at its home position, no rotation.
@@ -318,6 +415,26 @@ fn update_fragment_transforms(
         }
     }
 }
+
+fn sync_fragment_heat(
+    sim: Res<SimulationSettings>,
+    settings: Res<FragmentHeatSettings>,
+    fragments: Option<Res<FragmentMaterials>>,
+    mut materials: ResMut<Assets<HotFragmentMaterial>>,
+) {
+    if !sim.is_changed() && !settings.is_changed() {
+        return;
+    }
+    let Some(f) = fragments else { return };
+    for handle in [&f.floor, &f.wall, &f.outer_shell] {
+        if let Some(mut m) = materials.get_mut(handle) {
+            m.extension.heat.x = sim.seconds;
+            m.extension.heat.w = settings.glow_multiplier;
+        }
+    }
+}
+
+// ---- Deterministic per-fragment randomness ------------------------------
 
 fn jitter_for(col: u32, side_i: u32, base_speed: f32) -> Vec3 {
     let key = col.wrapping_mul(2).wrapping_add(side_i) ^ 0x5A5A_A5A5;
