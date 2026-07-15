@@ -1,17 +1,14 @@
 // Laser source: a camera-facing billboard rendered as a lens-flare "star"
-// (tight bright core + horizontal & vertical diffraction spikes) that pulses
-// on and off in sim time. The whole rig is a pure function of sim.seconds.
+// (tight bright core + horizontal & vertical diffraction spikes). CPU decides
+// each frame whether the source is actively hitting a fragment; the vertex/
+// fragment shaders just position + shade + apply the CPU-computed brightness.
 //
 // The mesh is a unit quad at the origin (POSITION.xy ∈ ±1). The vertex shader
 // treats POSITION.xy as the corner direction and billboards in view space so
 // the quad always faces the camera with a constant on-screen pixel radius.
-// The fragment shader draws the star in that corner space, then multiplies
-// by a sharp sinusoidal pulse.
 
 #import bevy_pbr::mesh_view_bindings::view
 #import bevy_pbr::mesh_functions
-
-const TAU: f32 = 6.28318530718;
 
 struct Vertex {
     @builtin(instance_index) instance_index: u32,
@@ -26,7 +23,7 @@ struct VertexOutput {
 struct LaserSourceUniform {
     // xyz = linear RGB, w = peak intensity multiplier.
     emissive: vec4<f32>,
-    // x = pixel_radius, y = sim_seconds, z = pulse_freq, w = unused
+    // x = pixel_radius, y = brightness_scale, zw = unused
     params: vec4<f32>,
 }
 
@@ -76,12 +73,11 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         discard;
     }
 
-    // Sharp sinusoidal pulse: bright peaks separated by dark gaps. pow(., 12)
-    // makes the on-portion of each cycle narrow so it reads as a strobe.
-    let phase = material.params.y * material.params.z * TAU;
-    let pulse = pow(max(0.0, sin(phase)), 12.0);
+    // CPU-driven scale: full brightness while a fragment is actively heating,
+    // DIM_SCALE (typically 0.15) during the brief gap between heating windows.
+    let scale = material.params.y;
 
-    let rgb = material.emissive.rgb * material.emissive.w * brightness * pulse;
-    let alpha = clamp(brightness * pulse, 0.0, 1.0);
+    let rgb = material.emissive.rgb * material.emissive.w * brightness * scale;
+    let alpha = clamp(brightness * scale, 0.0, 1.0);
     return vec4<f32>(rgb, alpha);
 }

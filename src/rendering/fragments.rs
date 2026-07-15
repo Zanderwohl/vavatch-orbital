@@ -25,6 +25,7 @@ use bevy::render::render_resource::{
 use bevy::shader::ShaderRef;
 use std::f32::consts::TAU;
 
+use crate::rendering::noise_texture::{NoiseSurface, NoiseTextures};
 use crate::simulation::SimulationSettings;
 use crate::simulation::destruction::Destruction;
 use crate::simulation::orbital::Orbital;
@@ -35,7 +36,9 @@ const MAX_JITTER_FRACTION: f32 = 0.05;
 const SHADER_PATH: &str = "shaders/fragments_hot.wgsl";
 
 // Contact-pulse defaults. See fragments_hot.wgsl for the piecewise.
-const DEFAULT_HEATING_DURATION: f32 = 10.0;
+// Public so the laser-source star can drive its "any fragment currently
+// heating?" check off the same window.
+pub const DEFAULT_HEATING_DURATION: f32 = 10.0;
 // 100× brighter than the previous 4.0 baseline so the pulse comfortably
 // clears the HDR bloom threshold from any zoom level.
 const DEFAULT_HEATING_INTENSITY: f32 = 4000.0;
@@ -80,7 +83,10 @@ impl Plugin for FragmentsPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(MaterialPlugin::<HotFragmentMaterial>::default())
             .init_resource::<FragmentHeatSettings>()
-            .add_systems(Update, (spawn_fragments, sync_fragment_heat));
+            .add_systems(
+                Update,
+                (spawn_fragments, sync_fragment_heat, sync_fragment_textures),
+            );
     }
 }
 
@@ -168,7 +174,7 @@ pub type HotFragmentMaterial = ExtendedMaterial<StandardMaterial, FragmentHeat>;
 struct FragmentMaterials {
     floor: Handle<HotFragmentMaterial>,
     wall: Handle<HotFragmentMaterial>,
-    outer_shell: Handle<HotFragmentMaterial>,
+    back: Handle<HotFragmentMaterial>,
 }
 
 fn steel_material() -> HotFragmentMaterial {
@@ -199,6 +205,7 @@ fn spawn_fragments(
     stored: Option<Res<FragmentMaterials>>,
     sim: Res<SimulationSettings>,
     heat_settings: Res<FragmentHeatSettings>,
+    noise_textures: Option<Res<NoiseTextures>>,
     orbitals: Query<(&Orbital, &Destruction), Added<Destruction>>,
 ) {
     // Prepare (or reuse) the three material handles the first time an orbital shows up.
@@ -209,28 +216,31 @@ fn spawn_fragments(
         FragmentMaterials {
             floor: stored.floor.clone(),
             wall: stored.wall.clone(),
-            outer_shell: stored.outer_shell.clone(),
+            back: stored.back.clone(),
         }
     } else {
-        let make = || {
+        let make = |surface: NoiseSurface| {
             let mut m = steel_material();
             m.extension.heat.x = sim.seconds;
             m.extension.heat.w = heat_settings.glow_multiplier;
             m.extension.world_from_sim = Mat4::from_scale(Vec3::splat(sim.scale));
+            if let Some(t) = noise_textures.as_ref() {
+                m.base.base_color_texture = Some(t.get(surface).clone());
+            }
             m
         };
-        let floor = materials.add(make());
-        let wall = materials.add(make());
-        let outer_shell = materials.add(make());
+        let floor = materials.add(make(NoiseSurface::Floor));
+        let wall = materials.add(make(NoiseSurface::Wall));
+        let back = materials.add(make(NoiseSurface::Back));
         let m = FragmentMaterials {
             floor: floor.clone(),
             wall: wall.clone(),
-            outer_shell: outer_shell.clone(),
+            back: back.clone(),
         };
         commands.insert_resource(FragmentMaterials {
             floor,
             wall,
-            outer_shell,
+            back,
         });
         m
     };
@@ -358,9 +368,13 @@ fn spawn_face(
     let front_handle = meshes.add(front_mesh);
     let back_handle = meshes.add(back_mesh);
 
+    // Floor front = inside-of-ring surface (mapped to `floor` texture);
+    // floor back  = ring's outer shell as seen from space (`back` texture).
+    // Wall front + back both use the `wall` texture — the same edge appears
+    // on both sides of the mesh.
     let (front_mat, back_mat) = match face {
-        FragmentFace::Floor => (mats.floor.clone(), mats.outer_shell.clone()),
-        FragmentFace::Wall => (mats.wall.clone(), mats.outer_shell.clone()),
+        FragmentFace::Floor => (mats.floor.clone(), mats.back.clone()),
+        FragmentFace::Wall => (mats.wall.clone(), mats.wall.clone()),
     };
 
     // Transform is ignored — the vertex shader computes world position from
@@ -487,11 +501,34 @@ fn sync_fragment_heat(
     }
     let Some(f) = fragments else { return };
     let world_from_sim = Mat4::from_scale(Vec3::splat(sim.scale));
-    for handle in [&f.floor, &f.wall, &f.outer_shell] {
+    for handle in [&f.floor, &f.wall, &f.back] {
         if let Some(mut m) = materials.get_mut(handle) {
             m.extension.heat.x = sim.seconds;
             m.extension.heat.w = settings.glow_multiplier;
             m.extension.world_from_sim = world_from_sim;
+        }
+    }
+}
+
+/// Rebind fragment materials' `base_color_texture` when the shared
+/// `NoiseTextures` handles change (e.g. after a Regenerate replaces a handle).
+fn sync_fragment_textures(
+    noise: Option<Res<NoiseTextures>>,
+    fragments: Option<Res<FragmentMaterials>>,
+    mut materials: ResMut<Assets<HotFragmentMaterial>>,
+) {
+    let Some(noise) = noise else { return };
+    if !noise.is_changed() {
+        return;
+    }
+    let Some(f) = fragments else { return };
+    for (handle, surface) in [
+        (&f.floor, NoiseSurface::Floor),
+        (&f.wall, NoiseSurface::Wall),
+        (&f.back, NoiseSurface::Back),
+    ] {
+        if let Some(mut m) = materials.get_mut(handle) {
+            m.base.base_color_texture = Some(noise.get(surface).clone());
         }
     }
 }
