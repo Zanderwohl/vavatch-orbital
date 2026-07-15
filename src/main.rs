@@ -1,3 +1,25 @@
+mod rendering;
+mod scene;
+mod simulation;
+mod ui;
+
+use bevy::prelude::*;
+
 fn main() {
-    println!("Hello, world!");
+    App::new()
+        .add_plugins(DefaultPlugins.set(WindowPlugin {
+            primary_window: Some(Window {
+                title: "Vavatch Orbital".into(),
+                resolution: (1280u32, 720u32).into(),
+                ..default()
+            }),
+            ..default()
+        }))
+        .add_plugins((
+            simulation::SimulationPlugin,
+            rendering::RenderingPlugin,
+            ui::UiPlugin,
+            scene::ScenePlugin,
+        ))
+        .run();
 }
