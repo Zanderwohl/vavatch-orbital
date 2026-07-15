@@ -1,3 +1,4 @@
+pub mod destruction;
 pub mod orbital;
 
 use bevy::prelude::*;

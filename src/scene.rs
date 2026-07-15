@@ -2,6 +2,7 @@ use bevy::prelude::*;
 
 use crate::rendering::grid::Grid;
 use crate::simulation::SimulationTransform;
+use crate::simulation::destruction::Destruction;
 use crate::simulation::orbital::Orbital;
 
 pub struct ScenePlugin;
@@ -26,6 +27,7 @@ fn setup(mut commands: Commands) {
 
     commands.spawn((
         Orbital::default(),
+        Destruction::default(),
         SimulationTransform(Mat4::IDENTITY),
         Transform::IDENTITY,
     ));

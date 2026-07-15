@@ -1,17 +1,20 @@
+#![allow(dead_code)]
+
 use bevy::prelude::*;
 use std::f32::consts::TAU;
 
+use crate::simulation::SimUpdate;
 use crate::simulation::orbital::Orbital;
 
 const CIRCLE_SEGMENTS: usize = 128;
 const STRUT_COUNT: usize = 16;
-const ORBITAL_COLOR: Color = Color::srgb(0.4, 0.7, 1.0);
+pub const ORBITAL_COLOR: Color = Color::srgb(0.4, 0.7, 1.0);
 
 pub struct OrbitalRenderPlugin;
 
 impl Plugin for OrbitalRenderPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, intact_gizmo);
+        app.add_systems(Update, intact_gizmo.after(SimUpdate::ApplyToTransforms));
     }
 }
 
