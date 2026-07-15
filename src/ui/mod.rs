@@ -20,13 +20,22 @@ impl Plugin for UiPlugin {
     }
 }
 
-fn toggle_ui_windows(keys: Res<ButtonInput<KeyCode>>, mut ui: ResMut<UiState>) {
+fn toggle_ui_windows(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut contexts: EguiContexts,
+    mut ui: ResMut<UiState>,
+) -> Result {
+    // Suppress the toggle while egui owns keyboard focus (e.g. editing a DragValue).
+    if contexts.ctx_mut()?.egui_wants_keyboard_input() {
+        return Ok(());
+    }
     if keys.just_pressed(KeyCode::Digit1) || keys.just_pressed(KeyCode::Numpad1) {
         ui.time_window_open = !ui.time_window_open;
     }
     if keys.just_pressed(KeyCode::Digit2) || keys.just_pressed(KeyCode::Numpad2) {
         ui.scale_window_open = !ui.scale_window_open;
     }
+    Ok(())
 }
 
 fn time_ui(
