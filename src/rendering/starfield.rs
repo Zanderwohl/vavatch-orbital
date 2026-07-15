@@ -62,7 +62,13 @@ impl Material for StarfieldMaterial {
         SHADER_PATH.into()
     }
     fn alpha_mode(&self) -> AlphaMode {
-        AlphaMode::Opaque
+        // Additive blending. Brightness is baked into the RGB output, so dim
+        // stars add tiny values (nearly invisible), bright stars add lots,
+        // and the black background stays black. Opaque would write those
+        // dim-RGB values as-is over whatever the star's quad covers,
+        // punching dark rectangles into scene geometry — the "value written
+        // as alpha=1 opaque" bug.
+        AlphaMode::Add
     }
 
     fn specialize(

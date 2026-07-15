@@ -51,8 +51,12 @@ fn vertex(vertex: Vertex) -> VertexOutput {
 
     var clip = view.clip_from_view * vec4<f32>(pos_view, 1.0);
 
-    // Clamp to background depth so the starfield renders behind the scene.
-    clip.z = clip.w;
+    // Pin to the far plane so the starfield renders behind the scene.
+    // Bevy uses reverse-Z (near = 1.0, far = 0.0) with `GreaterEqual` depth
+    // compare, so setting NDC z = 0 makes any real geometry win the depth
+    // test. Setting `clip.z = clip.w` (NDC z = 1) puts stars at the NEAR
+    // plane and made them draw ON TOP of everything.
+    clip.z = 0.0;
 
     out.clip_position = clip;
     out.corner = vertex.corner;
