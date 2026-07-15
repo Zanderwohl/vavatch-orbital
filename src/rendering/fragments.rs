@@ -1,8 +1,27 @@
+//! Fragment rendering: 8192 quad meshes make up the orbital's inner surface,
+//! plus their post-release drift and tumble.
+//!
+//! All positioning math lives in the vertex shader
+//! (`assets/shaders/fragments_hot.wgsl`). CPU-side per-frame work is:
+//!   - one uniform write (sim_seconds + heat params) per changed frame,
+//!   - one Mat4 uniform write for the sim→world scale on `sim.scale` changes,
+//! and that's it. Per-fragment `Transform`s are never touched after spawn —
+//! Bevy's `GlobalTransform` propagation and per-instance re-upload become
+//! effective no-ops. The vertex shader reads the fragment's centroid,
+//! pre-baked velocity, tumble axis/rate, and release time from custom mesh
+//! attributes, then computes `sim_position = centroid + velocity * dt +
+//! rotate(tumble, position_local)` and multiplies by `world_from_sim`.
+
 use bevy::asset::RenderAssetUsages;
-use bevy::mesh::{Indices, PrimitiveTopology};
-use bevy::pbr::{ExtendedMaterial, MaterialExtension};
+use bevy::camera::visibility::NoFrustumCulling;
+use bevy::mesh::{
+    Indices, MeshVertexAttribute, MeshVertexBufferLayoutRef, PrimitiveTopology,
+};
+use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline};
 use bevy::prelude::*;
-use bevy::render::render_resource::AsBindGroup;
+use bevy::render::render_resource::{
+    AsBindGroup, RenderPipelineDescriptor, SpecializedMeshPipelineError, VertexFormat,
+};
 use bevy::shader::ShaderRef;
 use std::f32::consts::TAU;
 
@@ -22,10 +41,27 @@ const DEFAULT_HEATING_DURATION: f32 = 10.0;
 const DEFAULT_HEATING_INTENSITY: f32 = 4000.0;
 const DEFAULT_GLOW_MULTIPLIER: f32 = 5.0;
 
+// Custom per-vertex attributes for shader-side positioning. IDs are unique
+// u64s; the "FRAG" prefix (0x4652_4147) matches the earlier scheme.
+pub const ATTRIBUTE_CENTROID: MeshVertexAttribute = MeshVertexAttribute::new(
+    "FragCentroid",
+    0x4652_4147_0002,
+    VertexFormat::Float32x3,
+);
+pub const ATTRIBUTE_VEL_RELEASE: MeshVertexAttribute = MeshVertexAttribute::new(
+    "FragVelRelease",
+    0x4652_4147_0003,
+    VertexFormat::Float32x4,
+);
+pub const ATTRIBUTE_TUMBLE: MeshVertexAttribute = MeshVertexAttribute::new(
+    "FragTumble",
+    0x4652_4147_0004,
+    VertexFormat::Float32x4,
+);
+
 #[derive(Resource)]
 pub struct FragmentHeatSettings {
-    /// Runtime scale on the fragment emissive output. Multiplies both the
-    /// heating-window pulse and the cooling blackbody. Tune upward to boost
+    /// Runtime scale on the fragment emissive output. Tune upward to boost
     /// bloom visibility.
     pub glow_multiplier: f32,
 }
@@ -44,10 +80,7 @@ impl Plugin for FragmentsPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(MaterialPlugin::<HotFragmentMaterial>::default())
             .init_resource::<FragmentHeatSettings>()
-            .add_systems(
-                Update,
-                (spawn_fragments, update_fragment_transforms, sync_fragment_heat),
-            );
+            .add_systems(Update, (spawn_fragments, sync_fragment_heat));
     }
 }
 
@@ -57,29 +90,25 @@ enum FragmentFace {
     Wall,
 }
 
+/// Marker on every fragment mesh entity. All positioning data lives inside
+/// the mesh's vertex attributes; this component exists only so future systems
+/// can filter for fragments.
 #[derive(Component)]
-struct Fragment {
-    col: u32,
-    side_i: u32,
-    #[allow(dead_code)]
-    face: FragmentFace,
-    // Cached centroid in orbital-local (pre-scale) meters.
-    centroid_local: Vec3,
-}
+struct Fragment;
 
 // ---- Extended material ---------------------------------------------------
 //
-// Fields must appear in the same order (and with the same alignment) as the
-// corresponding `FragmentHeat` struct in `assets/shaders/fragments_hot.wgsl`.
+// `heat.xyzw` = (sim_seconds, heating_duration, heating_intensity, glow_multiplier)
+// `world_from_sim` is a Mat4 (currently pure scale) applied at the tail of the
+// vertex shader to bring the sim-space position into world space.
 // Bindings 100+ are reserved for extensions (0-99 = StandardMaterial).
 
 #[derive(Asset, AsBindGroup, TypePath, Debug, Clone)]
 pub struct FragmentHeat {
-    // Packed vec4 so the extension binding is a single WGSL-aligned uniform.
-    // Field order matches the `FragmentHeat` struct in the WGSL:
-    //   heat = (sim_seconds, heating_duration, heating_intensity, glow_multiplier)
     #[uniform(100)]
     pub heat: Vec4,
+    #[uniform(101)]
+    pub world_from_sim: Mat4,
 }
 
 impl Default for FragmentHeat {
@@ -91,16 +120,45 @@ impl Default for FragmentHeat {
                 DEFAULT_HEATING_INTENSITY,
                 DEFAULT_GLOW_MULTIPLIER,
             ),
+            world_from_sim: Mat4::IDENTITY,
         }
     }
 }
 
 impl MaterialExtension for FragmentHeat {
+    fn vertex_shader() -> ShaderRef {
+        SHADER_PATH.into()
+    }
     fn fragment_shader() -> ShaderRef {
         SHADER_PATH.into()
     }
-    fn deferred_fragment_shader() -> ShaderRef {
-        SHADER_PATH.into()
+    // We ignore the entity's Transform entirely — positioning happens in the
+    // vertex shader from per-vertex attributes. If prepass/shadows ran, Bevy's
+    // default vertex shaders would place every fragment at the origin. Disable
+    // both to avoid drawing 8192 stacked quads into depth/shadow textures.
+    fn enable_prepass() -> bool {
+        false
+    }
+    fn enable_shadows() -> bool {
+        false
+    }
+
+    fn specialize(
+        _pipeline: &MaterialExtensionPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        layout: &MeshVertexBufferLayoutRef,
+        _key: MaterialExtensionKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        let vertex_layout = layout.0.get_layout(&[
+            Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
+            Mesh::ATTRIBUTE_NORMAL.at_shader_location(1),
+            Mesh::ATTRIBUTE_UV_0.at_shader_location(2),
+            ATTRIBUTE_CENTROID.at_shader_location(3),
+            ATTRIBUTE_VEL_RELEASE.at_shader_location(4),
+            ATTRIBUTE_TUMBLE.at_shader_location(5),
+        ])?;
+        descriptor.vertex.buffers = vec![vertex_layout];
+        Ok(())
     }
 }
 
@@ -140,9 +198,13 @@ fn spawn_fragments(
     mut materials: ResMut<Assets<HotFragmentMaterial>>,
     stored: Option<Res<FragmentMaterials>>,
     sim: Res<SimulationSettings>,
+    heat_settings: Res<FragmentHeatSettings>,
     orbitals: Query<(&Orbital, &Destruction), Added<Destruction>>,
 ) {
     // Prepare (or reuse) the three material handles the first time an orbital shows up.
+    // Initialize the uniforms from current sim state — otherwise the material
+    // sits at world_from_sim = IDENTITY until the first is_changed frame, and
+    // the ring renders at 1:1 sim-meter world scale (giant) until then.
     let mats = if let Some(stored) = stored {
         FragmentMaterials {
             floor: stored.floor.clone(),
@@ -150,9 +212,16 @@ fn spawn_fragments(
             outer_shell: stored.outer_shell.clone(),
         }
     } else {
-        let floor = materials.add(steel_material());
-        let wall = materials.add(steel_material());
-        let outer_shell = materials.add(steel_material());
+        let make = || {
+            let mut m = steel_material();
+            m.extension.heat.x = sim.seconds;
+            m.extension.heat.w = heat_settings.glow_multiplier;
+            m.extension.world_from_sim = Mat4::from_scale(Vec3::splat(sim.scale));
+            m
+        };
+        let floor = materials.add(make());
+        let wall = materials.add(make());
+        let outer_shell = materials.add(make());
         let m = FragmentMaterials {
             floor: floor.clone(),
             wall: wall.clone(),
@@ -172,6 +241,7 @@ fn spawn_fragments(
         let inner_r = r - orb.edge_wall_height;
         let hw_wall = hw + orb.edge_wall_widening;
         let d_theta = TAU / dest.columns as f32;
+        let outward_speed = orb.angular_velocity() * orb.radius;
 
         for col in 0..dest.columns {
             let home_angle = col as f32 / dest.columns as f32 * TAU;
@@ -185,19 +255,23 @@ fn spawn_fragments(
             let u_b = (col + 1) as f32 / dest.columns as f32;
 
             let release_time = release_time_for(col, dest);
+            let (sh, ch) = home_angle.sin_cos();
+            let outward = Vec3::new(ch, sh, 0.0);
 
             for side_i in 0..2u32 {
                 let s: f32 = if side_i == 0 { -1.0 } else { 1.0 };
 
+                let velocity =
+                    outward * outward_speed + jitter_for(col, side_i, outward_speed);
+                let (tumble_axis, tumble_rate) = tumble_for(col, side_i);
+
                 // Floor face: 4 corners on the inner cylinder surface, radius r.
-                // z spans 0 to s*hw. V spans across the full ring width -hw..+hw → 0..1.
                 let floor_corners = [
                     Vec3::new(r * ca, r * sa, 0.0),
                     Vec3::new(r * cb, r * sb, 0.0),
                     Vec3::new(r * cb, r * sb, s * hw),
                     Vec3::new(r * ca, r * sa, s * hw),
                 ];
-                // z=0 maps to V=0.5; z=+hw → 1.0; z=-hw → 0.0.
                 let v_zero = 0.5;
                 let v_edge = if s > 0.0 { 1.0 } else { 0.0 };
                 let floor_uvs = [
@@ -215,7 +289,6 @@ fn spawn_fragments(
                     Vec3::new(inner_r * cb, inner_r * sb, s * hw_wall),
                     Vec3::new(inner_r * ca, inner_r * sa, s * hw_wall),
                 ];
-                // V=0 at ring edge, V=1 at wall top.
                 let wall_uvs = [
                     Vec2::new(u_a, 0.0),
                     Vec2::new(u_b, 0.0),
@@ -229,27 +302,27 @@ fn spawn_fragments(
                     &mut commands,
                     &mut meshes,
                     &mats,
-                    col,
-                    side_i,
                     FragmentFace::Floor,
                     floor_corners,
                     floor_uvs,
                     floor_front_hint,
                     release_time,
-                    sim.scale,
+                    velocity,
+                    tumble_axis,
+                    tumble_rate,
                 );
                 spawn_face(
                     &mut commands,
                     &mut meshes,
                     &mats,
-                    col,
-                    side_i,
                     FragmentFace::Wall,
                     wall_corners,
                     wall_uvs,
                     wall_front_hint,
                     release_time,
-                    sim.scale,
+                    velocity,
+                    tumble_axis,
+                    tumble_rate,
                 );
             }
         }
@@ -260,19 +333,28 @@ fn spawn_face(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     mats: &FragmentMaterials,
-    col: u32,
-    side_i: u32,
     face: FragmentFace,
     corners: [Vec3; 4],
     uvs: [Vec2; 4],
     front_hint: Vec3,
     release_time: f32,
-    world_scale: f32,
+    velocity: Vec3,
+    tumble_axis: Vec3,
+    tumble_rate: f32,
 ) {
     let centroid = (corners[0] + corners[1] + corners[2] + corners[3]) * 0.25;
     let local: [Vec3; 4] = std::array::from_fn(|i| corners[i] - centroid);
 
-    let (front_mesh, back_mesh) = build_face_meshes(local, uvs, front_hint, release_time);
+    let (front_mesh, back_mesh) = build_face_meshes(
+        local,
+        uvs,
+        front_hint,
+        centroid,
+        velocity,
+        release_time,
+        tumble_axis,
+        tumble_rate,
+    );
     let front_handle = meshes.add(front_mesh);
     let back_handle = meshes.add(back_mesh);
 
@@ -281,36 +363,23 @@ fn spawn_face(
         FragmentFace::Wall => (mats.wall.clone(), mats.outer_shell.clone()),
     };
 
-    // Attached-state transform at t=0. Default Destruction.start_time is > 0, so
-    // every fragment is attached at scene start; this places them correctly on
-    // frame 1 without depending on update_fragment_transforms racing spawn_fragments.
-    let initial_transform = Transform {
-        translation: centroid * world_scale,
-        rotation: Quat::IDENTITY,
-        scale: Vec3::splat(world_scale),
-    };
-
+    // Transform is ignored — the vertex shader computes world position from
+    // per-vertex attributes. NoFrustumCulling because the entity's AABB (near
+    // the origin, since Transform is Identity) doesn't reflect where the mesh
+    // actually renders.
     commands.spawn((
-        Fragment {
-            col,
-            side_i,
-            face,
-            centroid_local: centroid,
-        },
+        Fragment,
         Mesh3d(front_handle),
         MeshMaterial3d(front_mat),
-        initial_transform,
+        Transform::IDENTITY,
+        NoFrustumCulling,
     ));
     commands.spawn((
-        Fragment {
-            col,
-            side_i,
-            face,
-            centroid_local: centroid,
-        },
+        Fragment,
         Mesh3d(back_handle),
         MeshMaterial3d(back_mat),
-        initial_transform,
+        Transform::IDENTITY,
+        NoFrustumCulling,
     ));
 }
 
@@ -318,7 +387,11 @@ fn build_face_meshes(
     local: [Vec3; 4],
     uvs: [Vec2; 4],
     front_hint: Vec3,
+    centroid: Vec3,
+    velocity: Vec3,
     release_time: f32,
+    tumble_axis: Vec3,
+    tumble_rate: f32,
 ) -> (Mesh, Mesh) {
     // Natural CCW normal from vertex order 0→1→2.
     let ccw_normal = (local[1] - local[0])
@@ -339,8 +412,28 @@ fn build_face_meshes(
     let positions: Vec<[f32; 3]> = local.iter().map(|v| [v.x, v.y, v.z]).collect();
     let uv_attr: Vec<[f32; 2]> = uvs.iter().map(|v| [v.x, v.y]).collect();
 
-    let front = new_quad_mesh(&positions, &uv_attr, front_normal, &front_indices, release_time);
-    let back = new_quad_mesh(&positions, &uv_attr, back_normal, &back_indices, release_time);
+    let front = new_quad_mesh(
+        &positions,
+        &uv_attr,
+        front_normal,
+        &front_indices,
+        centroid,
+        velocity,
+        release_time,
+        tumble_axis,
+        tumble_rate,
+    );
+    let back = new_quad_mesh(
+        &positions,
+        &uv_attr,
+        back_normal,
+        &back_indices,
+        centroid,
+        velocity,
+        release_time,
+        tumble_axis,
+        tumble_rate,
+    );
     (front, back)
 }
 
@@ -349,7 +442,11 @@ fn new_quad_mesh(
     uvs: &[[f32; 2]],
     normal: Vec3,
     indices: &[u32; 6],
+    centroid: Vec3,
+    velocity: Vec3,
     release_time: f32,
+    tumble_axis: Vec3,
+    tumble_rate: f32,
 ) -> Mesh {
     let mut mesh = Mesh::new(
         PrimitiveTopology::TriangleList,
@@ -361,60 +458,23 @@ fn new_quad_mesh(
         vec![[normal.x, normal.y, normal.z]; 4],
     );
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs.to_vec());
-    // UV_1 hijacked to carry per-fragment release_time. The heat shader
-    // reads in.uv_b.x; nothing samples UV_B for real textures on these meshes.
-    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, vec![[release_time, 0.0]; 4]);
+    mesh.insert_attribute(
+        ATTRIBUTE_CENTROID,
+        vec![[centroid.x, centroid.y, centroid.z]; 4],
+    );
+    mesh.insert_attribute(
+        ATTRIBUTE_VEL_RELEASE,
+        vec![[velocity.x, velocity.y, velocity.z, release_time]; 4],
+    );
+    mesh.insert_attribute(
+        ATTRIBUTE_TUMBLE,
+        vec![[tumble_axis.x, tumble_axis.y, tumble_axis.z, tumble_rate]; 4],
+    );
     mesh.insert_indices(Indices::U32(indices.to_vec()));
     mesh
 }
 
-// ---- Per-frame systems --------------------------------------------------
-
-fn update_fragment_transforms(
-    orbital: Option<Single<(&Orbital, &Destruction)>>,
-    sim: Res<SimulationSettings>,
-    mut fragments: Query<(&Fragment, &mut Transform)>,
-) {
-    // Fragment transforms are a pure function of sim.seconds and sim.scale — nothing
-    // else feeds in. If neither has changed since we last ran (paused, no UI drag,
-    // no fixed-timestep tick), we can skip the whole 8192-entity write pass. Each
-    // write on Transform marks Changed<Transform>, which cascades into propagation
-    // + render-instance re-upload every frame otherwise.
-    if !sim.is_changed() {
-        return;
-    }
-
-    let Some(orbital) = orbital else { return };
-    let (orb, dest) = *orbital;
-
-    let t = sim.seconds;
-    let world_scale = sim.scale;
-    let outward_speed = orb.angular_velocity() * orb.radius;
-
-    for (frag, mut transform) in &mut fragments {
-        let home_angle = frag.col as f32 / dest.columns as f32 * TAU;
-        let release_time = release_time_for(frag.col, dest);
-
-        if t < release_time {
-            // Attached: centroid at its home position, no rotation.
-            transform.translation = frag.centroid_local * world_scale;
-            transform.rotation = Quat::IDENTITY;
-            transform.scale = Vec3::splat(world_scale);
-        } else {
-            let (sh, ch) = home_angle.sin_cos();
-            let outward = Vec3::new(ch, sh, 0.0);
-            let v = outward * outward_speed + jitter_for(frag.col, frag.side_i, outward_speed);
-
-            let dt = t - release_time;
-            let (axis, rate) = tumble_for(frag.col, frag.side_i);
-            let spin = Quat::from_axis_angle(axis, rate * dt);
-
-            transform.translation = (frag.centroid_local + v * dt) * world_scale;
-            transform.rotation = spin;
-            transform.scale = Vec3::splat(world_scale);
-        }
-    }
-}
+// ---- Per-frame sync -----------------------------------------------------
 
 fn sync_fragment_heat(
     sim: Res<SimulationSettings>,
@@ -426,10 +486,12 @@ fn sync_fragment_heat(
         return;
     }
     let Some(f) = fragments else { return };
+    let world_from_sim = Mat4::from_scale(Vec3::splat(sim.scale));
     for handle in [&f.floor, &f.wall, &f.outer_shell] {
         if let Some(mut m) = materials.get_mut(handle) {
             m.extension.heat.x = sim.seconds;
             m.extension.heat.w = settings.glow_multiplier;
+            m.extension.world_from_sim = world_from_sim;
         }
     }
 }
