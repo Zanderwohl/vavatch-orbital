@@ -2,6 +2,7 @@ use bevy::prelude::*;
 
 use crate::rendering::grid::Grid;
 use crate::simulation::SimulationTransform;
+use crate::simulation::orbital::Orbital;
 
 pub struct ScenePlugin;
 
@@ -14,11 +15,17 @@ impl Plugin for ScenePlugin {
 fn setup(mut commands: Commands) {
     commands.spawn((
         Grid {
-            cell_size: 1.0,
-            line_color: Color::srgb(0.4, 0.7, 1.0),
+            cell_size: 1.0e9,
+            line_color: Color::srgb(0.5, 0.5, 0.5),
             width: 20,
             length: 20,
         },
+        SimulationTransform(Mat4::IDENTITY),
+        Transform::IDENTITY,
+    ));
+
+    commands.spawn((
+        Orbital::default(),
         SimulationTransform(Mat4::IDENTITY),
         Transform::IDENTITY,
     ));

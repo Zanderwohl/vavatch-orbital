@@ -41,12 +41,19 @@ fn time_ui(
         .open(&mut ui.time_window_open)
         .show(contexts.ctx_mut()?, |ui| {
             let playing = sim.playing;
-            ui.add_enabled(
-                !playing,
-                egui::Slider::new(&mut sim.seconds, 0.0..=60.0)
-                    .clamping(egui::SliderClamping::Edits)
-                    .fixed_decimals(1)
-                    .text("seconds"),
+            ui.horizontal(|ui| {
+                ui.label("seconds");
+                ui.add_enabled(
+                    !playing,
+                    egui::DragValue::new(&mut sim.seconds)
+                        .fixed_decimals(1)
+                        .speed(0.1),
+                );
+            });
+            ui.add(
+                egui::Slider::new(&mut sim.time_scale, 1.0..=100000.0)
+                    .logarithmic(true)
+                    .text("time scale"),
             );
             let label = if playing { "Pause" } else { "Play" };
             if ui.button(label).clicked() {
@@ -67,10 +74,10 @@ fn scale_ui(
     egui::Window::new("Scale")
         .open(&mut ui.scale_window_open)
         .show(contexts.ctx_mut()?, |ui| {
-            let mut divisor = (1.0 / sim.scale).clamp(1.0, 100_000.0);
+            let mut divisor = (1.0 / sim.scale).clamp(2.2e9, 2.2e12);
             let changed = ui
                 .add(
-                    egui::Slider::new(&mut divisor, 1.0..=100_000.0)
+                    egui::Slider::new(&mut divisor, 2.2e9..=2.2e12)
                         .logarithmic(true)
                         .text("1 / scale"),
                 )
