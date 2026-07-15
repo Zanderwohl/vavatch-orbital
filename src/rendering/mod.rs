@@ -1,5 +1,6 @@
 pub mod camera;
 pub mod destroyed_orbital;
+pub mod fragments;
 pub mod grid;
 pub mod orbital;
 
@@ -13,6 +14,7 @@ impl Plugin for RenderingPlugin {
             camera::CameraPlugin,
             grid::GridPlugin,
             destroyed_orbital::DestroyedOrbitalRenderPlugin,
+            fragments::FragmentsPlugin,
         ));
     }
 }
