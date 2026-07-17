@@ -308,11 +308,29 @@ fn spawn_fragments(
                 let wall_front_hint =
                     Vec3::new(-home_angle.cos(), -home_angle.sin(), -s).normalize();
 
+                // Shared tumble pivot for this (column, side). Both the floor
+                // and the wall face have to rotate around the same point,
+                // otherwise their shared outer edge drifts by (R − I)·ΔP as
+                // tumble accumulates. Midpoint of the two face centroids is a
+                // reasonable rigid-body-CoM approximation.
+                let floor_centroid = (floor_corners[0]
+                    + floor_corners[1]
+                    + floor_corners[2]
+                    + floor_corners[3])
+                    * 0.25;
+                let wall_centroid = (wall_corners[0]
+                    + wall_corners[1]
+                    + wall_corners[2]
+                    + wall_corners[3])
+                    * 0.25;
+                let pivot = (floor_centroid + wall_centroid) * 0.5;
+
                 spawn_face(
                     &mut commands,
                     &mut meshes,
                     &mats,
                     FragmentFace::Floor,
+                    pivot,
                     floor_corners,
                     floor_uvs,
                     floor_front_hint,
@@ -326,6 +344,7 @@ fn spawn_fragments(
                     &mut meshes,
                     &mats,
                     FragmentFace::Wall,
+                    pivot,
                     wall_corners,
                     wall_uvs,
                     wall_front_hint,
@@ -344,6 +363,7 @@ fn spawn_face(
     meshes: &mut Assets<Mesh>,
     mats: &FragmentMaterials,
     face: FragmentFace,
+    pivot: Vec3,
     corners: [Vec3; 4],
     uvs: [Vec2; 4],
     front_hint: Vec3,
@@ -352,14 +372,17 @@ fn spawn_face(
     tumble_axis: Vec3,
     tumble_rate: f32,
 ) {
-    let centroid = (corners[0] + corners[1] + corners[2] + corners[3]) * 0.25;
-    let local: [Vec3; 4] = std::array::from_fn(|i| corners[i] - centroid);
+    // Mesh vertex positions are corners relative to the shared pivot; the
+    // shader stores `pivot` in ATTRIBUTE_CENTROID and does
+    // `pivot + q · position_local + velocity·dt`. Passing the same pivot for
+    // this face's sibling face keeps the two welded together under tumble.
+    let local: [Vec3; 4] = std::array::from_fn(|i| corners[i] - pivot);
 
     let (front_mesh, back_mesh) = build_face_meshes(
         local,
         uvs,
         front_hint,
-        centroid,
+        pivot,
         velocity,
         release_time,
         tumble_axis,

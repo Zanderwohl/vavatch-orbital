@@ -269,7 +269,7 @@ pub fn starter_graph(s: NoiseSurface) -> LayerGraph {
                 },
                 Layer {
                     op: LayerOp::Noise {
-                        frequency: 1.0e-5,
+                        frequency: 6.0e-8,
                         seed_offset: 0,
                     },
                 },
@@ -282,8 +282,8 @@ pub fn starter_graph(s: NoiseSurface) -> LayerGraph {
                 },
                 Layer {
                     op: LayerOp::Gradient {
-                        a: [0.0 / 255.0, 9.0 / 255.0, 155.0 / 255.0, 1.0],
-                        b: [0.0 / 255.0, 199.0 / 255.0, 84.0 / 255.0, 1.0],
+                        a: [0.0 / 255.0, 53.0 / 255.0, 205.0 / 255.0, 1.0],
+                        b: [0.0 / 255.0, 92.0 / 255.0, 31.0 / 255.0, 1.0],
                         axis: GradientAxis::U,
                     },
                 },
