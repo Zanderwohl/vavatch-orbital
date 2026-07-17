@@ -16,7 +16,7 @@ use std::hash::{Hash, Hasher};
 
 use noise::{NoiseFn, Simplex};
 
-use crate::rendering::noise_texture::{NOISE_FREQUENCY_PER_METER, NoiseSurface};
+use crate::rendering::noise_texture::NoiseSurface;
 
 // ---- Data model ---------------------------------------------------------
 
@@ -90,6 +90,15 @@ pub enum LayerOp {
         /// Only consulted for `BlendMode::Blend` (0 = all A, 1 = all B).
         factor: f32,
     },
+    /// Gradient-map / palette lookup. `value` provides a per-pixel `t` (Rec.709
+    /// luma of its output, clamped to `[0, 1]`). We then sample `color` at
+    /// `(t * (W-1), 0)` — treating `color` as a 1D palette across the U axis of
+    /// the output. A U-axis `Gradient` used as `color` therefore acts as a
+    /// natural palette; other layers work but read only their top row.
+    Map {
+        value: u32,
+        color: u32,
+    },
 }
 
 impl LayerOp {
@@ -99,6 +108,7 @@ impl LayerOp {
             LayerOp::Gradient { .. } => "Gradient",
             LayerOp::Noise { .. } => "Noise",
             LayerOp::Mix { .. } => "Mix",
+            LayerOp::Map { .. } => "Map",
         }
     }
 }
@@ -154,6 +164,11 @@ pub fn hash_graph(g: &LayerGraph) -> u64 {
                 b.hash(&mut h);
                 factor.to_bits().hash(&mut h);
             }
+            LayerOp::Map { value, color } => {
+                4u8.hash(&mut h);
+                value.hash(&mut h);
+                color.hash(&mut h);
+            }
         }
     }
     h.finish()
@@ -191,10 +206,7 @@ pub fn reorder(g: &mut LayerGraph, from: usize, to_before: usize) {
         }) as u32
     };
     for l in &mut g.layers {
-        if let LayerOp::Mix { a, b, .. } = &mut l.op {
-            *a = remap(*a);
-            *b = remap(*b);
-        }
+        remap_inputs(&mut l.op, &remap);
     }
 }
 
@@ -216,50 +228,114 @@ pub fn delete(g: &mut LayerGraph, i: usize) {
         }) as u32
     };
     for l in &mut g.layers {
-        if let LayerOp::Mix { a, b, .. } = &mut l.op {
+        remap_inputs(&mut l.op, &remap);
+    }
+}
+
+fn remap_inputs(op: &mut LayerOp, remap: &impl Fn(u32) -> u32) {
+    match op {
+        LayerOp::Mix { a, b, .. } => {
             *a = remap(*a);
             *b = remap(*b);
         }
+        LayerOp::Map { value, color } => {
+            *value = remap(*value);
+            *color = remap(*color);
+        }
+        _ => {}
     }
 }
 
 // ---- Starter graphs -----------------------------------------------------
 
-/// Match the tint the pre-graph noise_texture generator used, so the ring
-/// visually matches after conversion.
-pub fn starter_tint(s: NoiseSurface) -> [f32; 4] {
-    match s {
-        NoiseSurface::Floor => [1.0, 0.45, 0.35, 1.0],
-        NoiseSurface::Back => [0.4, 0.55, 1.0, 1.0],
-        NoiseSurface::Wall => [0.5, 1.0, 0.55, 1.0],
-    }
-}
-
-/// Default per-surface graph: `Multiply(Noise, Color(tint))` as the output.
-/// Layers: [0] Mix Multiply(1, 2), [1] Noise, [2] Color(tint).
+/// Default per-surface graph.
+/// - Floor: gradient-map of `(Noise − Gradient(black→white))` through a
+///   blue→green color palette.
+/// - Back/Wall: `Multiply(Noise, Color(tint))` (the pre-Map default).
 pub fn starter_graph(s: NoiseSurface) -> LayerGraph {
-    LayerGraph {
-        layers: vec![
-            Layer {
-                op: LayerOp::Mix {
-                    mode: BlendMode::Multiply,
-                    a: 1,
-                    b: 2,
-                    factor: 0.5,
+    match s {
+        NoiseSurface::Floor => LayerGraph {
+            layers: vec![
+                Layer {
+                    op: LayerOp::Map { value: 1, color: 4 },
                 },
-            },
-            Layer {
-                op: LayerOp::Noise {
-                    frequency: NOISE_FREQUENCY_PER_METER as f32,
-                    seed_offset: 0,
+                Layer {
+                    op: LayerOp::Mix {
+                        mode: BlendMode::Subtract,
+                        a: 2,
+                        b: 3,
+                        factor: 0.5,
+                    },
                 },
-            },
-            Layer {
-                op: LayerOp::Color {
-                    rgba: starter_tint(s),
+                Layer {
+                    op: LayerOp::Noise {
+                        frequency: 1.0e-5,
+                        seed_offset: 0,
+                    },
                 },
-            },
-        ],
+                Layer {
+                    op: LayerOp::Gradient {
+                        a: [0.0, 0.0, 0.0, 1.0],
+                        b: [1.0, 1.0, 1.0, 1.0],
+                        axis: GradientAxis::U,
+                    },
+                },
+                Layer {
+                    op: LayerOp::Gradient {
+                        a: [0.0 / 255.0, 9.0 / 255.0, 155.0 / 255.0, 1.0],
+                        b: [0.0 / 255.0, 199.0 / 255.0, 84.0 / 255.0, 1.0],
+                        axis: GradientAxis::U,
+                    },
+                },
+            ],
+        },
+        NoiseSurface::Back | NoiseSurface::Wall => LayerGraph {
+            layers: vec![
+                Layer {
+                    op: LayerOp::Mix {
+                        mode: BlendMode::Blend,
+                        a: 1,
+                        b: 4,
+                        factor: 0.80,
+                    },
+                },
+                Layer {
+                    op: LayerOp::Mix {
+                        mode: BlendMode::Multiply,
+                        a: 2,
+                        b: 3,
+                        factor: 0.5,
+                    },
+                },
+                Layer {
+                    op: LayerOp::Noise {
+                        frequency: 1.0e-8,
+                        seed_offset: 0,
+                    },
+                },
+                Layer {
+                    op: LayerOp::Color {
+                        rgba: [192.0 / 255.0, 192.0 / 255.0, 192.0 / 255.0, 1.0],
+                    },
+                },
+                Layer {
+                    op: LayerOp::Map { value: 5, color: 6 },
+                },
+                Layer {
+                    op: LayerOp::Noise {
+                        frequency: 5.0e-7,
+                        seed_offset: 0,
+                    },
+                },
+                Layer {
+                    op: LayerOp::Gradient {
+                        a: [175.0 / 255.0, 175.0 / 255.0, 175.0 / 255.0, 1.0],
+                        b: [149.0 / 255.0, 149.0 / 255.0, 149.0 / 255.0, 1.0],
+                        axis: GradientAxis::U,
+                    },
+                },
+            ],
+        },
     }
 }
 
@@ -303,8 +379,8 @@ pub fn evaluate_rgba8(g: &LayerGraph, out_index: usize, p: SampleParams) -> Vec<
                 y,
                 w,
                 h,
-                sx_m: x as f64 * p.meters_per_px.0,
-                sy_m: y as f64 * p.meters_per_px.1,
+                mpx: p.meters_per_px.0,
+                mpy: p.meters_per_px.1,
             };
             let rgba = eval(g, out_index, &sample, p.seed, &mut cache, &mut in_progress);
             let base = ((y * w + x) * 4) as usize;
@@ -322,8 +398,17 @@ struct SamplePoint {
     y: u32,
     w: u32,
     h: u32,
-    sx_m: f64,
-    sy_m: f64,
+    mpx: f64,
+    mpy: f64,
+}
+
+impl SamplePoint {
+    fn sx_m(&self) -> f64 {
+        self.x as f64 * self.mpx
+    }
+    fn sy_m(&self) -> f64 {
+        self.y as f64 * self.mpy
+    }
 }
 
 fn eval(
@@ -372,8 +457,8 @@ fn eval(
             seed_offset,
         } => {
             let simplex = Simplex::new(seed.wrapping_add(*seed_offset));
-            let sx = p.sx_m * *frequency as f64;
-            let sy = p.sy_m * *frequency as f64;
+            let sx = p.sx_m() * *frequency as f64;
+            let sy = p.sy_m() * *frequency as f64;
             let n = (simplex.get([sx, sy]) as f32 * 0.5 + 0.5).clamp(0.0, 1.0);
             [n, n, n, 1.0]
         }
@@ -386,6 +471,28 @@ fn eval(
             let ca = eval_input(g, *a, idx, p, seed, cache, in_progress);
             let cb = eval_input(g, *b, idx, p, seed, cache, in_progress);
             mix(ca, cb, *mode, *factor)
+        }
+        LayerOp::Map { value, color } => {
+            let val = eval_input(g, *value, idx, p, seed, cache, in_progress);
+            let t = luma(val).clamp(0.0, 1.0);
+            let max_x = p.w.saturating_sub(1);
+            let lookup_x = (t * max_x as f32).round().clamp(0.0, max_x as f32) as u32;
+            let lookup = SamplePoint {
+                x: lookup_x,
+                y: 0,
+                w: p.w,
+                h: p.h,
+                mpx: p.mpx,
+                mpy: p.mpy,
+            };
+            // The outer cache/in_progress belong to `p`, not `lookup`, so we
+            // can't share them for the color subtree. Fresh scratch — with
+            // this layer marked in-progress to block a cycle back through us.
+            let n = g.layers.len();
+            let mut sub_cache = vec![None; n];
+            let mut sub_ip = vec![false; n];
+            sub_ip[idx] = true;
+            eval_input(g, *color, idx, &lookup, seed, &mut sub_cache, &mut sub_ip)
         }
     };
 
@@ -451,6 +558,12 @@ fn mix(a: [f32; 4], b: [f32; 4], mode: BlendMode, factor: f32) -> [f32; 4] {
 
 fn to_u8(x: f32) -> u8 {
     (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+/// Rec.709 luma — treats grayscale (R=G=B) as itself and weights colored
+/// pixels perceptually. Used by `Map` to derive `t` from a value input.
+fn luma(rgba: [f32; 4]) -> f32 {
+    0.2126 * rgba[0] + 0.7152 * rgba[1] + 0.0722 * rgba[2]
 }
 
 // ---- HSL blending -------------------------------------------------------

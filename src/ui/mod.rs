@@ -284,6 +284,13 @@ fn noise_ui(
                                 });
                                 ui.close();
                             }
+                            if ui.button("Map").clicked() {
+                                pending_add = Some(LayerOp::Map {
+                                    value: count.max(1) as u32,
+                                    color: count.max(1) as u32,
+                                });
+                                ui.close();
+                            }
                             ui.separator();
                             for m in BlendMode::ALL {
                                 if ui.button(m.label()).clicked() {
@@ -394,54 +401,57 @@ fn draw_layer_row(
 ) {
     let row_id = egui::Id::new(("noise_layer_row", surface_idx, idx));
     let layer = &mut graph.layers[idx];
-    ui.dnd_drag_source(row_id, idx, |ui| {
-        ui.horizontal(|ui| {
-            let label = if idx == 0 {
-                format!("▶ {}", idx)
-            } else {
-                format!("{}", idx)
-            };
-            ui.add_sized([32.0, PREVIEW_PX as f32], egui::Label::new(label));
-
-            if let Some(handle) = previews.get(idx) {
-                ui.image((handle.id(), egui::vec2(PREVIEW_PX as f32, PREVIEW_PX as f32)));
-            } else {
-                let (_r, _) = ui.allocate_exact_size(
-                    egui::vec2(PREVIEW_PX as f32, PREVIEW_PX as f32),
-                    egui::Sense::hover(),
-                );
-            }
-
-            ui.vertical(|ui| {
-                // Category selector — switching resets to that category's defaults.
-                let current = layer.op.category_label();
-                egui::ComboBox::from_id_salt(row_id.with("cat"))
-                    .selected_text(current)
-                    .width(90.0)
-                    .show_ui(ui, |ui| {
-                        for (label, mk) in category_options() {
-                            if ui.selectable_label(current == label, label).clicked()
-                                && current != label
-                            {
-                                *pending_action = Some(RowAction::ChangeCategory(idx, mk()));
-                            }
-                        }
-                    });
-
-                ui.horizontal_wrapped(|ui| {
-                    draw_op_widgets(ui, row_id, layer, idx, layer_count);
-                });
-
-                if ui.small_button("× delete").clicked() {
-                    *pending_action = Some(RowAction::Delete(idx));
+    ui.horizontal(|ui| {
+        // Grabbable region: number + preview only. Controls to the right
+        // stay outside the drag source so clicks on them behave normally.
+        ui.dnd_drag_source(row_id, idx, |ui| {
+            ui.horizontal(|ui| {
+                let label = if idx == 0 {
+                    format!("▶ {}", idx)
+                } else {
+                    format!("{}", idx)
+                };
+                ui.add_sized([32.0, PREVIEW_PX as f32], egui::Label::new(label));
+                if let Some(handle) = previews.get(idx) {
+                    ui.image((handle.id(), egui::vec2(PREVIEW_PX as f32, PREVIEW_PX as f32)));
+                } else {
+                    let (_r, _) = ui.allocate_exact_size(
+                        egui::vec2(PREVIEW_PX as f32, PREVIEW_PX as f32),
+                        egui::Sense::hover(),
+                    );
                 }
             });
+        });
+
+        ui.vertical(|ui| {
+            // Category selector — switching resets to that category's defaults.
+            let current = layer.op.category_label();
+            egui::ComboBox::from_id_salt(row_id.with("cat"))
+                .selected_text(current)
+                .width(90.0)
+                .show_ui(ui, |ui| {
+                    for (label, mk) in category_options() {
+                        if ui.selectable_label(current == label, label).clicked()
+                            && current != label
+                        {
+                            *pending_action = Some(RowAction::ChangeCategory(idx, mk()));
+                        }
+                    }
+                });
+
+            ui.horizontal_wrapped(|ui| {
+                draw_op_widgets(ui, row_id, layer, idx, layer_count);
+            });
+
+            if ui.small_button("× delete").clicked() {
+                *pending_action = Some(RowAction::Delete(idx));
+            }
         });
     });
     ui.add_space(2.0);
 }
 
-fn category_options() -> [(&'static str, fn() -> LayerOp); 4] {
+fn category_options() -> [(&'static str, fn() -> LayerOp); 5] {
     [
         ("Color", || LayerOp::Color {
             rgba: [1.0, 1.0, 1.0, 1.0],
@@ -461,6 +471,7 @@ fn category_options() -> [(&'static str, fn() -> LayerOp); 4] {
             b: 1,
             factor: 0.5,
         }),
+        ("Map", || LayerOp::Map { value: 1, color: 1 }),
     ]
 }
 
@@ -522,6 +533,24 @@ fn draw_op_widgets(
             if matches!(mode, BlendMode::Blend) {
                 ui.add(egui::Slider::new(factor, 0.0..=1.0).text("mix"));
             }
+        }
+        LayerOp::Map { value, color } => {
+            draw_input_combo(
+                ui,
+                row_id.with("input_value"),
+                value,
+                self_idx,
+                layer_count,
+                "value",
+            );
+            draw_input_combo(
+                ui,
+                row_id.with("input_color"),
+                color,
+                self_idx,
+                layer_count,
+                "color",
+            );
         }
     }
 }

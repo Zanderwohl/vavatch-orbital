@@ -40,13 +40,21 @@ impl Default for CameraControlSettings {
     }
 }
 
+/// Orbit-active is `esc_toggled || right_mouse_held`.
+/// `esc_toggled` is the sticky part flipped by Escape; RMB is transient.
+#[derive(Resource, Default)]
+pub struct OrbitLock {
+    pub esc_toggled: bool,
+}
+
 pub struct CameraPlugin;
 
 impl Plugin for CameraPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<CameraControlSettings>()
+            .init_resource::<OrbitLock>()
             .add_systems(Startup, spawn_camera)
-            .add_systems(Update, (toggle_cursor_grab, camera_orbit));
+            .add_systems(Update, (update_cursor_grab, camera_orbit).chain());
     }
 }
 
@@ -79,18 +87,24 @@ fn transform_from_look(look: &CameraLook) -> Transform {
     Transform::from_translation(dir * look.distance).looking_at(Vec3::ZERO, Vec3::Y)
 }
 
-fn toggle_cursor_grab(
+fn update_cursor_grab(
     mut cursor: Single<&mut CursorOptions>,
     keys: Res<ButtonInput<KeyCode>>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    mut lock: ResMut<OrbitLock>,
 ) {
     if keys.just_pressed(KeyCode::Escape) {
-        if cursor.grab_mode == CursorGrabMode::None {
-            cursor.grab_mode = CursorGrabMode::Locked;
-            cursor.visible = false;
-        } else {
-            cursor.grab_mode = CursorGrabMode::None;
-            cursor.visible = true;
-        }
+        lock.esc_toggled = !lock.esc_toggled;
+    }
+    let orbit_active = lock.esc_toggled || buttons.pressed(MouseButton::Right);
+    let want_grab = if orbit_active {
+        CursorGrabMode::Locked
+    } else {
+        CursorGrabMode::None
+    };
+    if cursor.grab_mode != want_grab {
+        cursor.grab_mode = want_grab;
+        cursor.visible = !orbit_active;
     }
 }
 

@@ -230,7 +230,7 @@ impl Plugin for NoiseTexturePlugin {
         app.init_resource::<NoiseJobs>()
             .init_resource::<NoiseGraphs>()
             .add_systems(Startup, init_noise_textures)
-            .add_systems(Update, poll_generation_jobs);
+            .add_systems(Update, (poll_generation_jobs, auto_regen_startup));
     }
 }
 
@@ -275,6 +275,30 @@ pub fn dispatch_job(
             pixels,
         });
     });
+}
+
+/// Auto-dispatch full-res jobs for each surface on the first few frames so
+/// the ring lands on the real textures without the user having to hit
+/// Regenerate. The `Startup` seed is a tiny 256×256 placeholder; these bring
+/// in the aspect-matched full textures.
+fn auto_regen_startup(
+    mut frame: Local<u32>,
+    mut jobs: ResMut<NoiseJobs>,
+    graphs: Res<NoiseGraphs>,
+    orbitals: Query<&Orbital>,
+) {
+    *frame += 1;
+    let surface = match *frame {
+        4 => NoiseSurface::Floor,
+        5 => NoiseSurface::Back,
+        6 => NoiseSurface::Wall,
+        _ => return,
+    };
+    let Some(orb) = orbitals.iter().next() else {
+        return;
+    };
+    let graph = graphs.get(surface).clone();
+    dispatch_job(jobs.as_mut(), surface, orb, graph);
 }
 
 fn poll_generation_jobs(
